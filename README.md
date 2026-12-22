@@ -3,7 +3,21 @@
 ## What does this app do?
 Calculates Tumour Mutational Burden (TMB) from an annotated VCF using [pyTMB](https://github.com/bioinfo-pf-curie/TMB).
 
-The app first checks that the BED, BAM, and GTF inputs use a consistent chromosome naming convention (all `chr`-prefixed or all without prefix), failing early if they disagree. It then uses mosdepth to compute a sample-specific, coverage-based effective genome size from the input BAM and capture BED (subject to the `min_coverage` and `min_mapquality` thresholds), and runs pyTMB against the annotated VCF using the supplied VAF, population allele frequency, depth and alt-depth filters — with the variant-config YAML selected via `vcf_yaml` — to produce a TMB score, its 95% confidence interval, and filtering statistics.
+TMB is defined over one transcript per gene: the MANE Select transcript, given by the controlled TMB BED (`bed`).
+
+The app first checks that the BED, BAM, and GTF inputs use a consistent chromosome naming convention (all `chr`-prefixed or all without prefix), failing early if they disagree. It then:
+
+1. merges the TMB BED into non-overlapping regions;
+2. uses mosdepth to compute a sample-specific, coverage-based effective genome size over those regions (intersected with protein-coding GTF exons, subject to the `min_coverage` and `min_mapquality` thresholds);
+3. restricts the VCF to the same regions (`bcftools view -R`, keeping records whose REF span overlaps a region);
+4. keeps only each variant's VEP CSQ entry for the BED transcript (column 5) whose region the variant overlaps, so the variant is classified on the MANE Select transcript of the exon it is in. Entries VEP adds for nearby genes (upstream/downstream_gene_variant, e.g. STAT3 for a variant in a STAT5A exon) are ignored. Variants with no annotation on the overlapped transcript are dropped and listed in the job log. If two genes' exons ever overlap in the BED, the more severe of their consequences is kept;
+5. splits that CSQ entry into INFO tags with `bcftools +split-vep` (without `-s worst`, so consequence terms keep VEP's case and match the annotation YAML exactly);
+6. runs pyTMB using the supplied VAF, population allele frequency, depth and alt-depth filters, the caller config selected via `vcf_yaml` and the consequence lists in `annotation_yaml`, to produce a TMB score, its 95% confidence interval, and filtering statistics.
+
+### Changes in v2.0.0
+- `bed` is now the MANE Select TMB BED (with transcript IDs in column 5), used for the effective genome size, the variant restriction and transcript selection. Previously variants were not restricted to the BED and each was classified on its worst consequence across all annotated transcripts (`split-vep -s worst`), which also lowercased consequence terms so UTR variants were counted as coding.
+- New required input `annotation_yaml`, replacing the `vep.yml` previously bundled in the app. The annotation YAML is now a separately controlled and signed-off reference file.
+- Breaking changes to inputs and to the TMB definition, hence a major version.
 
 If either the effective-genome-size computation or pyTMB itself exits with a non-zero status, the job fails. Given that both commands complete successfully, the app instead writes a fallback TMB report populated with `NA` values if the computed effective genome size is not a valid positive integer, or if pyTMB produces an empty report.
 
@@ -20,10 +34,11 @@ This app may be executed as a standalone app to calculate TMB for a tumour sampl
 
 **Inputs (required)**:
 
-- `vcf`: VEP-annotated VCF file (`.vcf`, `.vcf.gz`, `.bcf`, `.bcf.gz`). Users should confirm that the VEP annotation field positions in the input VCF match those expected by the `vep.yaml` config, as a mismatch will cause pyTMB to misparse annotations without necessarily raising an error.
+- `vcf`: VEP-annotated VCF file (`.vcf`, `.vcf.gz`, `.bcf`, `.bcf.gz`). Its CSQ must include the `Feature` (transcript) and `Consequence` subfields, and must annotate the TMB BED's transcripts using the same versioned RefSeq accessions.
 - `bam`: BAM file used to compute the sample-specific, coverage-based effective genome size.
 - `bam_bai`: BAM index file (`.bam.bai` / `.bai`) required by `mosdepth` for coverage computation.
-- `bed`: Capture design BED file. Should be 0-based, sorted, and with no header.
+- `bed`: Controlled TMB BED: coding exons ±5 bp of one MANE Select transcript per gene, with columns chrom, start, end, gene, transcript[, exon] (0-based, no header). This is a separately controlled and signed-off reference file; use the version specified in the assay configuration.
+- `annotation_yaml`: pyTMB annotation (dbConfig) YAML with the VEP consequence lists used by the coding, non-coding, synonymous and splicing filters, and the population-frequency fields. Use the controlled copy matching the VEP configuration of the input VCF.
 - `gtf`: Genome annotation GTF file (`.gtf` / `.gtf.gz`).
 - `vcf_yaml` (`string`): VCF YAML configuration, selecting the variant-config file used by pyTMB. Options are: `tso500` or `tnhaplotyper2`. Default: `tnhaplotyper2`.
 
@@ -54,7 +69,8 @@ dx run eggd_pyTMB \
   -ivcf="sample.vep_annotated.vcf.gz" \
   -ibam="sample.bam" \
   -ibam_bai="sample.bam.bai" \
-  -ibed="capture_design.bed" \
+  -ibed="tmb_mane_select_5bp.bed" \
+  -iannotation_yaml="vep.yml" \
   -igtf="annotation.gtf" \
   -ivcf_yaml="tnhaplotyper2" \
   -ivaf=0.05 \
@@ -67,8 +83,9 @@ dx run eggd_pyTMB \
 
 The above will do the following:
 - verify that the BED, BAM, and GTF files use a consistent chromosome naming convention
-- compute a coverage-based effective genome size from `sample.bam` restricted to `capture_design.bed`, using the `min_coverage` and `min_mapquality` thresholds
-- filter the annotated VCF (using the `tnhaplotyper2` variant config) to variants with VAF ≥ 0.05, population AF ≤ 0.0001, total depth ≥ 50 and alt depth ≥ 2
+- compute a coverage-based effective genome size from `sample.bam` over the regions in `tmb_mane_select_5bp.bed`, using the `min_coverage` and `min_mapquality` thresholds
+- restrict the annotated VCF to the same regions and classify each variant on its MANE Select transcript
+- filter (using the `tnhaplotyper2` variant config and the consequence lists in `vep.yml`) to non-synonymous, non-splice coding variants with VAF ≥ 0.05, population AF < 0.0001, total depth ≥ 50 and alt depth ≥ 2
 - calculate the TMB score and 95% CI over the resulting variant set
 
 This is the source code for an app that runs on the DNAnexus Platform.
