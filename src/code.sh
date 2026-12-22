@@ -11,7 +11,7 @@ set -exo pipefail
 
 # Writes a TMB report populated with NA values, used as a fallback when
 # effective genome size or pyTMB itself fails to produce a valid result.
-# Usage: _create_na_tmb_report <output_file> <input_vcf> <vaf> <maf> <min_depth> <min_alt_depth> <effective_genome_size> <vcf_yaml> [sample_name]
+# Usage: _create_na_tmb_report <output_file> <input_vcf> <vaf> <maf> <min_depth> <min_alt_depth> <effective_genome_size> <vcf_yaml> <annotation_yaml> [sample_name]
 _create_na_tmb_report() {
     local output_file="$1"
     local input_vcf="$2"
@@ -21,23 +21,24 @@ _create_na_tmb_report() {
     local min_alt_depth_val="$6"
     local egs="$7"
     local vcf_yaml="${8:-None}"
-    local sample_name="${9:-None}"
+    local annotation_yaml="${9:-None}"
+    local sample_name="${10:-None}"
 
- 
+
     if [[ -z "$output_file" || -z "$input_vcf" || -z "$vaf_val" || -z "$maf_val" || -z "$min_depth_val" || -z "$min_alt_depth_val" || -z "$egs" ]]; then
-        echo "Usage: _create_na_tmb_report <output_file> <input_vcf> <vaf> <maf> <min_depth> <min_alt_depth> <effective_genome_size> <vcf_yaml> [sample_name]" >&2
+        echo "Usage: _create_na_tmb_report <output_file> <input_vcf> <vaf> <maf> <min_depth> <min_alt_depth> <effective_genome_size> <vcf_yaml> <annotation_yaml> [sample_name]" >&2
         return 1
     fi
- 
+
     cat > "$output_file" <<EOF
 pyTMB version= 1.6.0
 When= $(date +%Y-%m-%d)
- 
+
 Input= ${input_vcf}
 Sample= ${sample_name}
- 
+
 Config caller= ${vcf_yaml}
-Config databases= /home/dnanexus/pytmb/config/vep.yml
+Config databases= ${annotation_yaml}
  
 Filters:
 -------
@@ -143,9 +144,21 @@ main() {
         exit 1
     fi
 
+    # TMB regions: the TMB BED (MANE Select coding exons +/-5 bp) reduced to
+    # sorted, merged chrom/start/end. Merging removes the few overlaps between
+    # exons of neighbouring genes, so no variant is selected twice and the
+    # region sum is not double counted. The same regions define both the
+    # effective genome size and which variants are counted.
+    TMB_REGIONS="/home/dnanexus/tmb_regions.bed"
+    cut -f1-3 "${bed_path}" | sort -k1,1 -k2,2n | bedtools merge -i - > "${TMB_REGIONS}"
+    if [[ ! -s "${TMB_REGIONS}" ]]; then
+        echo "Error: no regions in TMB BED ${bed_path}" >&2
+        exit 1
+    fi
+
     # Run pyEffGenomeSize and extract effective genome size
     if ! EFF_OUTPUT=$(python3 -m pytmb.cli.run_effgenomesize \
-    --bed "${bed_path}" \
+    --bed "${TMB_REGIONS}" \
     --gtf "${gtf_path}" \
     --filterNonCoding \
     --bam "${bam_path}" \
@@ -165,24 +178,41 @@ main() {
     TMB_REPORT="/home/dnanexus/out/tmb_report/${SAMPLE}_TMB.txt"
     assay_vcf_yaml="/home/dnanexus/pytmb/config/${vcf_yaml}_vcf.yml"  # default to tnhaplotyper2 if not provided
 
-    # split VCF as CSQ is nested and pyTMB cannot handle nested CSQ fields. This is a temporary workaround until pyTMB is updated to handle nested CSQ fields.
+    # 1. Restrict the VCF to the TMB regions. -R needs a bgzipped, indexed
+    #    VCF; --regions-overlap 1 keeps a record if its REF span overlaps a
+    #    region (so deletions starting just outside an exon are included).
+    bcftools view -Oz -o input.vcf.gz "${vcf_path}"
+    bcftools index -t input.vcf.gz
+
+    # 2. Keep only the CSQ entry for the TMB BED transcript (MANE Select)
+    #    whose region the variant overlaps, so each variant is classified on
+    #    the transcript of the exon it is in, instead of the worst consequence
+    #    across every transcript VEP annotated (including nearby genes'
+    #    upstream/downstream entries). Records with no annotation on that
+    #    transcript are dropped and listed in the log.
+    # 3. Split the single remaining CSQ entry into INFO tags for pyTMB. No -s:
+    #    the consequence terms keep VEP's own case, matching annotation_yaml
+    #    exactly (split-vep -s worst lowercases them, e.g. 3_prime_utr_variant).
     export BCFTOOLS_PLUGINS=/usr/local/libexec/bcftools/
-    # -a CSQ: specify the INFO field to split, which is CSQ in this case. This is the field that contains the VEP annotations.
-    # -c -: tells split-vep which CSQ subfields to pull out into their own INFO tags.
-    # -s worst: select the worst consequence for each variant, which is the most deleterious one. This is important for TMB calculation, as we want to count the most impactful variants.
-    bcftools +split-vep "${vcf_path}" -c - -a CSQ  -s worst -Oz -o split.vcf.gz
+    DROPPED="/home/dnanexus/${SAMPLE}_dropped_records.tsv"
+    bcftools view -R "${TMB_REGIONS}" --regions-overlap 1 input.vcf.gz \
+        | python3 /home/dnanexus/pytmb/select_transcript_csq.py \
+            --bed "${bed_path}" --dropped "${DROPPED}" \
+        | bcftools +split-vep - -c - -a CSQ -Oz -o split.vcf.gz
+    echo "Records dropped before pyTMB (no annotation on the overlapped TMB BED transcript):"
+    cat "${DROPPED}"
 
     # Single check: catches the no-match sentinel, any non-numeric value, AND zero
     if [[ ! "${EFF_GENOME_SIZE}" =~ ^[1-9][0-9]*$ ]]; then
         echo "Error: Effective genome size ('${EFF_GENOME_SIZE}') is not a valid positive integer." >&2
-        _create_na_tmb_report "${TMB_REPORT}" "${vcf_path}" "${vaf}" "${maf}" "${min_depth}" "${min_alt_depth}" "${EFF_GENOME_SIZE}" "${assay_vcf_yaml}" "${SAMPLE}"
+        _create_na_tmb_report "${TMB_REPORT}" "${vcf_path}" "${vaf}" "${maf}" "${min_depth}" "${min_alt_depth}" "${EFF_GENOME_SIZE}" "${assay_vcf_yaml}" "${annotation_yaml_name}" "${SAMPLE}"
     else
         echo "Effective genome size is ${EFF_GENOME_SIZE} bp"  
         # run pyTMB, capture output to the report file, and capture exit status separately
         if ! python3 -m pytmb.cli.run_tmb \
             -i split.vcf.gz \
             --varConfig "/home/dnanexus/pytmb/config/${vcf_yaml}_vcf.yml" \
-            --dbConfig "/home/dnanexus/pytmb/config/vep.yml" \
+            --dbConfig "${annotation_yaml_path}" \
             --effGenomeSize "${EFF_GENOME_SIZE}" \
             --vaf "${vaf}" --maf "${maf}" \
             --minDepth "${min_depth}" --minAltDepth "${min_alt_depth}" \
@@ -200,7 +230,7 @@ main() {
             echo "pyTMB completed successfully"
         else
             echo "pyTMB completed with no report data; creating an NA report" >&2
-            _create_na_tmb_report "${TMB_REPORT}" "${vcf_path}" "${vaf}" "${maf}" "${min_depth}" "${min_alt_depth}"  "${EFF_GENOME_SIZE}" "${assay_vcf_yaml}" "${SAMPLE}"
+            _create_na_tmb_report "${TMB_REPORT}" "${vcf_path}" "${vaf}" "${maf}" "${min_depth}" "${min_alt_depth}"  "${EFF_GENOME_SIZE}" "${assay_vcf_yaml}" "${annotation_yaml_name}" "${SAMPLE}"
         fi
     fi
 
