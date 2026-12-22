@@ -184,23 +184,42 @@ main() {
     bcftools view -Oz -o input.vcf.gz "${vcf_path}"
     bcftools index -t input.vcf.gz
 
-    # 2. Keep only the CSQ entry for the TMB BED transcript (MANE Select)
-    #    whose region the variant overlaps, so each variant is classified on
-    #    the transcript of the exon it is in, instead of the worst consequence
-    #    across every transcript VEP annotated (including nearby genes'
-    #    upstream/downstream entries). Records with no annotation on that
-    #    transcript are dropped and listed in the log.
-    # 3. Split the single remaining CSQ entry into INFO tags for pyTMB. No -s:
-    #    the consequence terms keep VEP's own case, matching annotation_yaml
-    #    exactly (split-vep -s worst lowercases them, e.g. 3_prime_utr_variant).
-    export BCFTOOLS_PLUGINS=/usr/local/libexec/bcftools/
-    DROPPED="/home/dnanexus/${SAMPLE}_dropped_records.tsv"
     bcftools view -R "${TMB_REGIONS}" --regions-overlap 1 input.vcf.gz \
-        | python3 /home/dnanexus/pytmb/select_transcript_csq.py \
-            --bed "${bed_path}" --dropped "${DROPPED}" \
-        | bcftools +split-vep - -c - -a CSQ -Oz -o split.vcf.gz
-    echo "Records dropped before pyTMB (no annotation on the overlapped TMB BED transcript):"
-    cat "${DROPPED}"
+        -Oz -o regions.vcf.gz
+
+    # 2. TMB BED transcripts (MANE Select): column 4, which must be a
+    #    versioned transcript ID (rejects a BED with gene symbols in column 4).
+    TRANSCRIPTS="/home/dnanexus/tmb_transcripts.txt"
+    cut -f4 "${bed_path}" | sort -u > "${TRANSCRIPTS}"
+    if grep -qvE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}"; then
+        echo "Error: column 4 of ${bed_path} must be a versioned transcript ID" \
+            "(e.g. NM_000546.6); found:" >&2
+        grep -vE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}" | head -5 >&2
+        exit 1
+    fi
+
+    # 3. Split CSQ into INFO tags for pyTMB, one record per CSQ entry (-d),
+    #    keeping only entries for the TMB BED transcripts. Each variant is
+    #    then classified on its MANE Select transcript instead of the worst
+    #    consequence across every transcript VEP annotated. Variants with no
+    #    entry for a TMB BED transcript are dropped. A variant VEP also
+    #    annotated on a neighbouring MANE Select gene (e.g. STAT3 within 5 kb
+    #    of a STAT5A exon) gets a second, upstream/downstream_gene_variant
+    #    record, which pyTMB removes as non-coding. No -s: the consequence
+    #    terms keep VEP's own case, matching annotation_yaml exactly
+    #    (split-vep -s worst lowercases them, e.g. 3_prime_utr_variant).
+    export BCFTOOLS_PLUGINS=/usr/local/libexec/bcftools/
+    bcftools +split-vep regions.vcf.gz -c - -a CSQ -d \
+        -i "Feature=@${TRANSCRIPTS}" -Oz -o split.vcf.gz
+
+    N_REGION=$(bcftools view -H regions.vcf.gz | wc -l)
+    N_SITES=$(bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\n' split.vcf.gz | sort -u | wc -l)
+    N_RECORDS=$(bcftools view -H split.vcf.gz | wc -l)
+    echo "TMB BED transcripts: $(wc -l < "${TRANSCRIPTS}")"
+    echo "VCF records in TMB regions: ${N_REGION}"
+    echo "Dropped (no annotation on a TMB BED transcript): $((N_REGION - N_SITES))"
+    echo "Records passed to pyTMB: ${N_RECORDS}" \
+        "($((N_RECORDS - N_SITES)) extra for variants annotated on two TMB BED transcripts)"
 
     # Single check: catches the no-match sentinel, any non-numeric value, AND zero
     if [[ ! "${EFF_GENOME_SIZE}" =~ ^[1-9][0-9]*$ ]]; then

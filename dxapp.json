@@ -13,7 +13,7 @@
       "patterns": [
         "*.bed"
       ],
-      "help": "Controlled TMB BED: coding exons +/-5 bp of one MANE Select transcript per gene, as chrom, start, end, gene, transcript[, exon]. 0-based, no header. Defines the effective genome size, which variants are counted, and (column 5) which transcript's VEP consequence is used."
+      "help": "Controlled TMB BED: coding exons +/-5 bp of one MANE Select transcript per gene, as chrom, start, end, transcript (e.g. NM_000546.6). 0-based, no header. Defines the effective genome size, which variants are counted, and (column 4) which transcript's VEP consequence is used."
     },
     {
       "name": "gtf",
