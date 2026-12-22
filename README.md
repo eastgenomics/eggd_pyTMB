@@ -14,11 +14,6 @@ The app first checks that the BED, BAM, and GTF inputs use a consistent chromoso
 5. a variant that VEP also annotated on a neighbouring MANE Select gene (e.g. STAT3, within 5 kb of a STAT5A exon) gets a second record for that gene as upstream/downstream_gene_variant, which pyTMB's non-coding filter removes. It is not counted, but it is included in the filtering statistics, so these can be a few records higher than the number of variants. A variant coding in two TMB BED transcripts would be counted twice; this cannot happen with a TMB BED in which no two genes' exons overlap;
 6. runs pyTMB using the supplied VAF, population allele frequency, depth and alt-depth filters, the caller config selected via `vcf_yaml` and the consequence lists in `annotation_yaml`, to produce a TMB score, its 95% confidence interval, and filtering statistics.
 
-### Changes in v2.0.0
-- `bed` is now the MANE Select TMB BED (with transcript IDs in column 4), used for the effective genome size, the variant restriction and transcript selection. Previously variants were not restricted to the BED and each was classified on its worst consequence across all annotated transcripts (`split-vep -s worst`), which also lowercased consequence terms so UTR variants were counted as coding.
-- New required input `annotation_yaml`, replacing the `vep.yml` previously bundled in the app. The annotation YAML is now a separately controlled and signed-off reference file.
-- Breaking changes to inputs and to the TMB definition, hence a major version.
-
 If either the effective-genome-size computation or pyTMB itself exits with a non-zero status, the job fails. Given that both commands complete successfully, the app instead writes a fallback TMB report populated with `NA` values if the computed effective genome size is not a valid positive integer, or if pyTMB produces an empty report.
 
 ## What are the typical use cases for this app?
