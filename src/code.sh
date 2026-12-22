@@ -145,9 +145,9 @@ main() {
     fi
 
     # TMB regions: the TMB BED (MANE Select coding exons +/-5 bp) reduced to
-    # sorted, merged chrom/start/end. Merging removes the few overlaps between
-    # exons of neighbouring genes, so no variant is selected twice and the
-    # region sum is not double counted. The same regions define both the
+    # sorted, merged chrom/start/end. Merging joins intervals that overlap
+    # after padding (e.g. closely spaced MUC16 exons), so the total region
+    # size in the log isn't double counted. The same regions define both the
     # effective genome size and which variants are counted.
     TMB_REGIONS="/home/dnanexus/tmb_regions.bed"
     cut -f1-3 "${bed_path}" | sort -k1,1 -k2,2n | bedtools merge -i - > "${TMB_REGIONS}"
