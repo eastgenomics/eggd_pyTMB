@@ -78,26 +78,34 @@ EOF
     echo "Written: ${output_file}"
 }
 
-# check_chr_consistency <bed_path> <bam_path> <gtf_path>
-# Verifies that BED, BAM, and GTF files all use the same chromosome
+# check_chr_consistency <bed_path> <bam_path> <gtf_path> <vcf_path>
+# Verifies that BED, BAM, GTF and VCF files all use the same chromosome
 # naming convention (either all "chr"-prefixed or all without prefix).
+# A VCF named differently from the BED would match no TMB region, giving a
+# TMB of 0 with no error.
 # Returns 0 if consistent, 1 otherwise (with details printed to stderr).
 check_chr_consistency() {
     local bed_path="$1"
     local bam_path="$2"
     local gtf_path="$3"
+    local vcf_path="$4"
 
-    local bed_chr gtf_chr bam_chr
-    local bed_style gtf_style bam_style
+    local bed_chr gtf_chr bam_chr vcf_chr
+    local bed_style gtf_style bam_style vcf_style
 
     # Extract a representative chromosome name from each file
     bed_chr=$(head -n1 "${bed_path}" | cut -f1)
     gtf_chr=$(zgrep -v -E '^#' "${gtf_path}" | head -n1 | cut -f1)
     bam_chr=$(samtools view -H "${bam_path}" | awk -F'\t' '/^@SQ/{for(i=1;i<=NF;i++) if ($i ~ /^SN:/) {print substr($i,4); exit}}')
+    # VCF: first ##contig ID in the header, else the first record's CHROM
+    vcf_chr=$(bcftools view -h "${vcf_path}" | awk '/^##contig=<ID=/{sub(/^##contig=<ID=/, ""); sub(/[,>].*/, ""); print; exit}')
+    if [[ -z "${vcf_chr}" ]]; then
+        vcf_chr=$(bcftools view -H "${vcf_path}" | head -n1 | cut -f1)
+    fi
 
-    if [[ -z "${bed_chr}" || -z "${gtf_chr}" || -z "${bam_chr}" ]]; then
+    if [[ -z "${bed_chr}" || -z "${gtf_chr}" || -z "${bam_chr}" || -z "${vcf_chr}" ]]; then
         echo "Error: could not determine chromosome naming from one or more files" >&2
-        echo "  bed_chr='${bed_chr}' gtf_chr='${gtf_chr}' bam_chr='${bam_chr}'" >&2
+        echo "  bed_chr='${bed_chr}' gtf_chr='${gtf_chr}' bam_chr='${bam_chr}' vcf_chr='${vcf_chr}'" >&2
         return 1
     fi
 
@@ -105,16 +113,19 @@ check_chr_consistency() {
     [[ "${bed_chr}" == chr* ]] && bed_style="chr" || bed_style="nochr"
     [[ "${gtf_chr}" == chr* ]] && gtf_style="chr" || gtf_style="nochr"
     [[ "${bam_chr}" == chr* ]] && bam_style="chr" || bam_style="nochr"
+    [[ "${vcf_chr}" == chr* ]] && vcf_style="chr" || vcf_style="nochr"
 
-    if [[ "${bed_style}" != "${gtf_style}" || "${bed_style}" != "${bam_style}" ]]; then
-        echo "Error: chromosome naming mismatch between BED, GTF, and BAM files" >&2
+    if [[ "${bed_style}" != "${gtf_style}" || "${bed_style}" != "${bam_style}" \
+          || "${bed_style}" != "${vcf_style}" ]]; then
+        echo "Error: chromosome naming mismatch between BED, GTF, BAM and VCF files" >&2
         echo "  BED (${bed_chr}) -> ${bed_style}" >&2
         echo "  GTF (${gtf_chr}) -> ${gtf_style}" >&2
         echo "  BAM (${bam_chr}) -> ${bam_style}" >&2
+        echo "  VCF (${vcf_chr}) -> ${vcf_style}" >&2
         return 1
     fi
 
-    echo "Chromosome naming consistent across BED, GTF, and BAM (${bed_style})"
+    echo "Chromosome naming consistent across BED, GTF, BAM and VCF (${bed_style})"
     return 0
 }
 
@@ -124,9 +135,9 @@ main() {
 
 
     mkdir -p /home/dnanexus/out/tmb_report
-    # Check chromosome naming consistency between BED, BAM, and GTF files.
+    # Check chromosome naming consistency between BED, BAM, GTF and VCF files.
     # Fail early if inconsistent to avoid downstream errors in pyEffGenomeSize and pyTMB.
-    if ! check_chr_consistency "${bed_path}" "${bam_path}" "${gtf_path}"; then
+    if ! check_chr_consistency "${bed_path}" "${bam_path}" "${gtf_path}" "${vcf_path}"; then
         echo "Error: chromosome naming check failed — see output above" >&2
         exit 1
     fi
@@ -153,6 +164,43 @@ main() {
     cut -f1-3 "${bed_path}" | sort -k1,1 -k2,2n | bedtools merge -i - > "${TMB_REGIONS}"
     if [[ ! -s "${TMB_REGIONS}" ]]; then
         echo "Error: no regions in TMB BED ${bed_path}" >&2
+        exit 1
+    fi
+
+    # TMB BED transcripts (MANE Select): column 4, which must be a versioned
+    # transcript ID (rejects a BED with gene symbols in column 4).
+    TRANSCRIPTS="/home/dnanexus/tmb_transcripts.txt"
+    cut -f4 "${bed_path}" | sort -u > "${TRANSCRIPTS}"
+    if grep -qvE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}"; then
+        echo "Error: column 4 of ${bed_path} must be a versioned transcript ID" \
+            "(e.g. NM_000546.6); found:" >&2
+        grep -vE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}" | head -5 >&2
+        exit 1
+    fi
+
+    # No two transcripts' intervals may overlap: a variant in both would get
+    # a record for each and could be counted twice. Intervals are clustered
+    # by overlap (end-to-end contact is not an overlap); a cluster holding
+    # more than one transcript is an error.
+    if ! cut -f1-4 "${bed_path}" | sort -k1,1 -k2,2n | awk -F'\t' '
+            $1 != c || $2 >= e {
+                if (n > 1) { print c ":" s "-" e; bad = 1 }
+                c = $1; s = $2; e = $3; n = 0; delete seen
+            }
+            $3 > e { e = $3 }
+            !($4 in seen) { seen[$4] = 1; n++ }
+            END { if (n > 1) { print c ":" s "-" e; bad = 1 }; exit bad }' \
+            > /home/dnanexus/overlapping_transcripts.txt; then
+        echo "Error: intervals of different transcripts overlap in ${bed_path}:" >&2
+        head -5 /home/dnanexus/overlapping_transcripts.txt >&2
+        exit 1
+    fi
+
+    # pyTMB must read the split INFO tags (tag: ""). With tag: "CSQ" it would
+    # read the raw CSQ, with every transcript's entry, for each variant.
+    if ! grep -qE "^tag:[[:space:]]*(\"\"|'')[[:space:]]*(#.*)?$" "${annotation_yaml_path}"; then
+        echo "Error: ${annotation_yaml_name} must set tag: \"\" so pyTMB reads" \
+            "the INFO tags split from CSQ" >&2
         exit 1
     fi
 
@@ -187,18 +235,7 @@ main() {
     bcftools view -R "${TMB_REGIONS}" --regions-overlap 1 input.vcf.gz \
         -Oz -o regions.vcf.gz
 
-    # 2. TMB BED transcripts (MANE Select): column 4, which must be a
-    #    versioned transcript ID (rejects a BED with gene symbols in column 4).
-    TRANSCRIPTS="/home/dnanexus/tmb_transcripts.txt"
-    cut -f4 "${bed_path}" | sort -u > "${TRANSCRIPTS}"
-    if grep -qvE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}"; then
-        echo "Error: column 4 of ${bed_path} must be a versioned transcript ID" \
-            "(e.g. NM_000546.6); found:" >&2
-        grep -vE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}" | head -5 >&2
-        exit 1
-    fi
-
-    # 3. Split CSQ into INFO tags for pyTMB, one record per CSQ entry (-d),
+    # 2. Split CSQ into INFO tags for pyTMB, one record per CSQ entry (-d),
     #    keeping only entries for the TMB BED transcripts. Each variant is
     #    then classified on its MANE Select transcript instead of the worst
     #    consequence across every transcript VEP annotated. Variants with no
