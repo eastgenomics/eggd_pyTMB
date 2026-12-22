@@ -3,17 +3,17 @@
   "title": "eggd_pyTMB",
   "summary": "Calculates Tumour Mutational Burden (TMB) from an annotated VCF using pyTMB",
   "dxapi": "1.0.0",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "inputSpec": [
     {
       "name": "bed",
       "class": "file",
       "optional": false,
-      "label": "Capture BED file",
+      "label": "TMB BED file (MANE Select)",
       "patterns": [
         "*.bed"
       ],
-      "help": "Capture design BED file. Should be 0-based, sorted, and with no header."
+      "help": "Controlled TMB BED: coding exons +/-5 bp of one MANE Select transcript per gene, as chrom, start, end, transcript (e.g. NM_000546.6). 0-based, no header. Defines the effective genome size, which variants are counted, and (column 4) which transcript's VEP consequence is used."
     },
     {
       "name": "gtf",
@@ -24,6 +24,16 @@
         "*.gtf", "*.gtf.gz"
       ],
       "help": "Genome annotation GTF file."
+    },
+    {
+      "name": "annotation_yaml",
+      "class": "file",
+      "optional": false,
+      "label": "pyTMB annotation YAML",
+      "patterns": [
+        "*.yml", "*.yaml"
+      ],
+      "help": "pyTMB annotation (dbConfig) YAML: the VEP consequence lists used for the coding, non-coding, synonymous and splicing filters, and the population-frequency fields. Use the controlled copy that matches the VEP configuration of the input VCF."
     },
     {
       "name": "vcf",

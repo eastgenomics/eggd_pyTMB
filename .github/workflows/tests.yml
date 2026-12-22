@@ -1,0 +1,29 @@
+name: tests
+on: [pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zlib1g-dev libbz2-dev liblzma-dev libcurl4-openssl-dev
+      - name: Build bcftools 1.22 (as in the app's htslib asset)
+        run: |
+          wget -q https://github.com/samtools/bcftools/releases/download/1.22/bcftools-1.22.tar.bz2
+          tar xf bcftools-1.22.tar.bz2
+          cd bcftools-1.22
+          ./configure --prefix=/usr/local
+          make -j2
+          sudo make install
+      - name: Shellcheck (errors only)
+        run: shellcheck -S error src/code.sh test/run_tests.sh
+      - name: Run tests
+        run: bash test/run_tests.sh
