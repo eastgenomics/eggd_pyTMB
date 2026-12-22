@@ -129,6 +129,89 @@ check_chr_consistency() {
     return 0
 }
 
+# write_tmb_transcripts <bed_path> <transcripts_out>
+# Writes the TMB BED's transcripts (column 4, sorted, unique) to
+# <transcripts_out>. Column 4 must be a versioned transcript ID, which
+# rejects a BED with gene symbols in column 4.
+# Returns 0 if valid, 1 otherwise (with details printed to stderr).
+write_tmb_transcripts() {
+    local bed_path="$1"
+    local transcripts_out="$2"
+    local id_re='^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$'
+
+    cut -f4 "${bed_path}" | sort -u > "${transcripts_out}"
+    if [[ ! -s "${transcripts_out}" ]] || grep -qvE "${id_re}" "${transcripts_out}"; then
+        echo "Error: column 4 of ${bed_path} must be a versioned transcript ID" \
+            "(e.g. NM_000546.6); found:" >&2
+        grep -vE "${id_re}" "${transcripts_out}" | head -n5 >&2
+        return 1
+    fi
+    return 0
+}
+
+# check_no_transcript_overlaps <bed_path> <report_out>
+# No two transcripts' intervals may overlap: a variant in both would get a
+# record for each and could be counted twice. Intervals are clustered by
+# overlap (end-to-end contact is not an overlap); each cluster holding more
+# than one transcript is written to <report_out> as chrom:start-end.
+# Returns 0 if there are none, 1 otherwise (with details printed to stderr).
+check_no_transcript_overlaps() {
+    local bed_path="$1"
+    local report_out="$2"
+
+    if ! cut -f1-4 "${bed_path}" | sort -k1,1 -k2,2n | awk -F'\t' '
+            $1 != c || $2 >= e {
+                if (n > 1) { print c ":" s "-" e; bad = 1 }
+                c = $1; s = $2; e = $3; n = 0; delete seen
+            }
+            $3 > e { e = $3 }
+            !($4 in seen) { seen[$4] = 1; n++ }
+            END { if (n > 1) { print c ":" s "-" e; bad = 1 }; exit bad }' \
+            > "${report_out}"; then
+        echo "Error: intervals of different transcripts overlap in ${bed_path}:" >&2
+        head -n5 "${report_out}" >&2
+        return 1
+    fi
+    return 0
+}
+
+# check_annotation_yaml <yaml_path> <yaml_name>
+# pyTMB must read the INFO tags split from CSQ (tag: ""). With tag: "CSQ"
+# it would read the raw CSQ, with every transcript's entry, for each variant.
+# Returns 0 if tag is empty, 1 otherwise (with details printed to stderr).
+check_annotation_yaml() {
+    local yaml_path="$1"
+    local yaml_name="$2"
+
+    if ! grep -qE "^tag:[[:space:]]*(\"\"|'')[[:space:]]*(#.*)?$" "${yaml_path}"; then
+        echo "Error: ${yaml_name} must set tag: \"\" so pyTMB reads the INFO" \
+            "tags split from CSQ" >&2
+        return 1
+    fi
+    return 0
+}
+
+# select_tmb_transcripts <regions_vcf> <transcripts> <out_vcf>
+# Splits CSQ into INFO tags for pyTMB, one record per CSQ entry (-d), keeping
+# only entries for the TMB BED transcripts listed in <transcripts>. Each
+# variant is then classified on its MANE Select transcript instead of the
+# worst consequence across every transcript VEP annotated. Variants with no
+# entry for a TMB BED transcript are dropped. A variant VEP also annotated on
+# a neighbouring MANE Select gene (e.g. STAT3 within 5 kb of a STAT5A exon)
+# gets a second, upstream/downstream_gene_variant record, which pyTMB removes
+# as non-coding. No -s: the consequence terms keep VEP's own case, matching
+# annotation_yaml exactly (split-vep -s worst lowercases them, e.g.
+# 3_prime_utr_variant).
+select_tmb_transcripts() {
+    local regions_vcf="$1"
+    local transcripts="$2"
+    local out_vcf="$3"
+
+    export BCFTOOLS_PLUGINS="${BCFTOOLS_PLUGINS:-/usr/local/libexec/bcftools/}"
+    bcftools +split-vep "${regions_vcf}" -c - -a CSQ -d \
+        -i "Feature=@${transcripts}" -Oz -o "${out_vcf}"
+}
+
 main() {
 
     dx-download-all-inputs --parallel
@@ -167,42 +250,11 @@ main() {
         exit 1
     fi
 
-    # TMB BED transcripts (MANE Select): column 4, which must be a versioned
-    # transcript ID (rejects a BED with gene symbols in column 4).
+    # Validate the TMB BED and annotation YAML before the slow steps
     TRANSCRIPTS="/home/dnanexus/tmb_transcripts.txt"
-    cut -f4 "${bed_path}" | sort -u > "${TRANSCRIPTS}"
-    if grep -qvE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}"; then
-        echo "Error: column 4 of ${bed_path} must be a versioned transcript ID" \
-            "(e.g. NM_000546.6); found:" >&2
-        grep -vE '^(NM_|NR_|XM_|XR_|ENST)[^[:space:]]*\.[0-9]+$' "${TRANSCRIPTS}" | head -5 >&2
-        exit 1
-    fi
-
-    # No two transcripts' intervals may overlap: a variant in both would get
-    # a record for each and could be counted twice. Intervals are clustered
-    # by overlap (end-to-end contact is not an overlap); a cluster holding
-    # more than one transcript is an error.
-    if ! cut -f1-4 "${bed_path}" | sort -k1,1 -k2,2n | awk -F'\t' '
-            $1 != c || $2 >= e {
-                if (n > 1) { print c ":" s "-" e; bad = 1 }
-                c = $1; s = $2; e = $3; n = 0; delete seen
-            }
-            $3 > e { e = $3 }
-            !($4 in seen) { seen[$4] = 1; n++ }
-            END { if (n > 1) { print c ":" s "-" e; bad = 1 }; exit bad }' \
-            > /home/dnanexus/overlapping_transcripts.txt; then
-        echo "Error: intervals of different transcripts overlap in ${bed_path}:" >&2
-        head -5 /home/dnanexus/overlapping_transcripts.txt >&2
-        exit 1
-    fi
-
-    # pyTMB must read the split INFO tags (tag: ""). With tag: "CSQ" it would
-    # read the raw CSQ, with every transcript's entry, for each variant.
-    if ! grep -qE "^tag:[[:space:]]*(\"\"|'')[[:space:]]*(#.*)?$" "${annotation_yaml_path}"; then
-        echo "Error: ${annotation_yaml_name} must set tag: \"\" so pyTMB reads" \
-            "the INFO tags split from CSQ" >&2
-        exit 1
-    fi
+    write_tmb_transcripts "${bed_path}" "${TRANSCRIPTS}" || exit 1
+    check_no_transcript_overlaps "${bed_path}" /home/dnanexus/overlapping_transcripts.txt || exit 1
+    check_annotation_yaml "${annotation_yaml_path}" "${annotation_yaml_name}" || exit 1
 
     # Run pyEffGenomeSize and extract effective genome size
     if ! EFF_OUTPUT=$(python3 -m pytmb.cli.run_effgenomesize \
@@ -235,19 +287,8 @@ main() {
     bcftools view -R "${TMB_REGIONS}" --regions-overlap 1 input.vcf.gz \
         -Oz -o regions.vcf.gz
 
-    # 2. Split CSQ into INFO tags for pyTMB, one record per CSQ entry (-d),
-    #    keeping only entries for the TMB BED transcripts. Each variant is
-    #    then classified on its MANE Select transcript instead of the worst
-    #    consequence across every transcript VEP annotated. Variants with no
-    #    entry for a TMB BED transcript are dropped. A variant VEP also
-    #    annotated on a neighbouring MANE Select gene (e.g. STAT3 within 5 kb
-    #    of a STAT5A exon) gets a second, upstream/downstream_gene_variant
-    #    record, which pyTMB removes as non-coding. No -s: the consequence
-    #    terms keep VEP's own case, matching annotation_yaml exactly
-    #    (split-vep -s worst lowercases them, e.g. 3_prime_utr_variant).
-    export BCFTOOLS_PLUGINS=/usr/local/libexec/bcftools/
-    bcftools +split-vep regions.vcf.gz -c - -a CSQ -d \
-        -i "Feature=@${TRANSCRIPTS}" -Oz -o split.vcf.gz
+    # 2. Keep only the TMB BED transcripts' CSQ entries, split into INFO tags
+    select_tmb_transcripts regions.vcf.gz "${TRANSCRIPTS}" split.vcf.gz
 
     N_REGION=$(bcftools view -H regions.vcf.gz | wc -l)
     N_SITES=$(bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\n' split.vcf.gz | sort -u | wc -l)

@@ -83,5 +83,12 @@ The above will do the following:
 - filter (using the `tnhaplotyper2` variant config and the consequence lists in `annotation.yml`) to non-synonymous, non-splice coding variants with VAF ≥ 0.05, population AF < 0.0001, total depth ≥ 50 and alt depth ≥ 2
 - calculate the TMB score and 95% CI over the resulting variant set
 
+## Tests
+`test/run_tests.sh` tests the input checks (TMB BED transcripts and overlaps, annotation YAML `tag`, chromosome naming) and the transcript selection step in `src/code.sh`, on small fixtures it writes to a temporary directory. It needs bash, awk, gzip and bcftools with its plugins (set `BCFTOOLS_PLUGINS` if they are not in `/usr/local/libexec/bcftools/`):
+```
+bash test/run_tests.sh
+```
+The GitHub Actions workflow `.github/workflows/tests.yml` builds bcftools 1.22 (the version in the app's htslib asset) and runs these tests and `shellcheck -S error` on every pull request.
+
 This is the source code for an app that runs on the DNAnexus Platform.
 For more information about how to run or modify it, see https://documentation.dnanexus.com/.
