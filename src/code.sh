@@ -191,6 +191,45 @@ check_annotation_yaml() {
     return 0
 }
 
+# check_transcript_versions <regions_vcf> <transcripts>
+# Fails if VEP annotated a TMB BED transcript at a different version only
+# (e.g. the BED has NM_000546.6 and the VCF's CSQ has NM_000546.5 but never
+# .6), as after a VEP cache update without a matching TMB BED. Every variant
+# on that transcript would otherwise be dropped and the TMB silently lowered.
+# A BED transcript with no variant in the sample is not an error. Accessions
+# are compared without their .N version suffix.
+# Returns 0 if no mismatch, 1 otherwise (with details printed to stderr).
+check_transcript_versions() {
+    local regions_vcf="$1"
+    local transcripts="$2"
+    local mismatches
+
+    export BCFTOOLS_PLUGINS="${BCFTOOLS_PLUGINS:-/usr/local/libexec/bcftools/}"
+    if ! mismatches=$(bcftools +split-vep "${regions_vcf}" -a CSQ -d -f '%Feature\n' \
+            | sort -u | awk '
+                function base(id) { sub(/\.[0-9]+$/, "", id); return id }
+                NR == FNR { bed[base($1)] = $1; next }
+                !(base($1) in bed) { next }
+                $1 == bed[base($1)] { found[base($1)] = 1; next }
+                { other[base($1)] = other[base($1)] " " $1 }
+                END {
+                    for (b in other) if (!(b in found)) {
+                        print bed[b] " (TMB BED) annotated in the VCF only as" other[b]
+                    }
+                }' "${transcripts}" -); then
+        echo "Error: could not read CSQ Feature from ${regions_vcf}" >&2
+        return 1
+    fi
+    if [[ -n "${mismatches}" ]]; then
+        echo "Error: TMB BED transcript versions differ from the VEP" \
+            "annotation in ${regions_vcf}; check the VEP cache matches the" \
+            "TMB BED:" >&2
+        echo "${mismatches}" | sort | head -n10 >&2
+        return 1
+    fi
+    return 0
+}
+
 # select_tmb_transcripts <regions_vcf> <transcripts> <out_vcf>
 # Splits CSQ into INFO tags for pyTMB, one record per CSQ entry (-d), keeping
 # only entries for the TMB BED transcripts listed in <transcripts>. Each
@@ -286,6 +325,9 @@ main() {
 
     bcftools view -R "${TMB_REGIONS}" --regions-overlap 1 input.vcf.gz \
         -Oz -o regions.vcf.gz
+
+    # Fail if VEP annotated a BED transcript at a different version only
+    check_transcript_versions regions.vcf.gz "${TRANSCRIPTS}" || exit 1
 
     # 2. Keep only the TMB BED transcripts' CSQ entries, split into INFO tags
     select_tmb_transcripts regions.vcf.gz "${TRANSCRIPTS}" split.vcf.gz

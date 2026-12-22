@@ -9,7 +9,7 @@ The app first checks that the BED, BAM, GTF and VCF inputs use a consistent chro
 
 1. merges the TMB BED into non-overlapping regions;
 2. uses mosdepth to compute a sample-specific, coverage-based effective genome size over those regions (intersected with protein-coding GTF exons, subject to the `min_coverage` and `min_mapquality` thresholds);
-3. restricts the VCF to the same regions (`bcftools view -R`, keeping records whose REF span overlaps a region);
+3. restricts the VCF to the same regions (`bcftools view -R`, keeping records whose REF span overlaps a region), and fails if VEP annotated a TMB BED transcript there only at a different version, e.g. after a VEP cache update without a matching TMB BED, since every variant on it would otherwise be dropped;
 4. splits the VEP CSQ annotation into INFO tags with `bcftools +split-vep -d`, one record per CSQ entry, keeping only entries for the TMB BED transcripts (column 4). Each variant is classified on its MANE Select transcript, and variants with no entry for a TMB BED transcript are dropped (the count is in the job log). `-s worst` is not used, so consequence terms keep VEP's case and match the annotation YAML exactly;
 5. a variant that VEP also annotated on a neighbouring MANE Select gene (e.g. STAT3, within 5 kb of a STAT5A exon) gets a second record for that gene as upstream/downstream_gene_variant, which pyTMB's non-coding filter removes. It is not counted, but it is included in the filtering statistics, so these can be a few records higher than the number of variants. Because a variant in two TMB BED transcripts' intervals would get a record for each, the app fails if intervals of different transcripts overlap;
 6. runs pyTMB using the supplied VAF, population allele frequency, depth and alt-depth filters, the caller config selected via `vcf_yaml` and the consequence lists in `annotation_yaml`, to produce a TMB score, its 95% confidence interval, and filtering statistics.
@@ -84,7 +84,7 @@ The above will do the following:
 - calculate the TMB score and 95% CI over the resulting variant set
 
 ## Tests
-`test/run_tests.sh` tests the input checks (TMB BED transcripts and overlaps, annotation YAML `tag`, chromosome naming) and the transcript selection step in `src/code.sh`, on small fixtures it writes to a temporary directory. It needs bash, awk, gzip and bcftools with its plugins (set `BCFTOOLS_PLUGINS` if they are not in `/usr/local/libexec/bcftools/`):
+`test/run_tests.sh` tests the input checks (TMB BED transcripts and overlaps, annotation YAML `tag`, chromosome naming, TMB BED transcript versions against the VEP annotation) and the transcript selection step in `src/code.sh`, on small fixtures it writes to a temporary directory. It needs bash, awk, gzip and bcftools with its plugins (set `BCFTOOLS_PLUGINS` if they are not in `/usr/local/libexec/bcftools/`):
 ```
 bash test/run_tests.sh
 ```

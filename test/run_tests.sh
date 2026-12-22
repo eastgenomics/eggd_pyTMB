@@ -168,6 +168,37 @@ same "gnomAD field from the BED transcript's entry, not the other one" "0.2" \
     "$(bcftools query -i 'POS=400' -f '%gnomADe_AF\n' split.vcf.gz)"
 
 
+echo "== check_transcript_versions"
+# BED transcripts: NM_A.1 and NM_B.2 (transcripts.txt, written above).
+csq_vcf() {  # csq_vcf <file> <CSQ value per record...>; "." for no CSQ
+    local out="$1" pos=100 csq
+    shift
+    vcf_header 1 > "${out}"
+    for csq in "$@"; do
+        if [[ "${csq}" == "." ]]; then
+            printf '1\t%s\t.\tC\tT\t.\tPASS\t.\tGT\t0/1\n' "${pos}" >> "${out}"
+        else
+            printf '1\t%s\t.\tC\tT\t.\tPASS\tCSQ=%s\tGT\t0/1\n' "${pos}" "${csq}" >> "${out}"
+        fi
+        pos=$((pos + 100))
+    done
+}
+csq_vcf v_exact.vcf "T|A|missense_variant|NM_A.1|" "T|B|missense_variant|NM_B.2|"
+expect ok "BED versions match the VCF" check_transcript_versions v_exact.vcf transcripts.txt
+csq_vcf v_shift.vcf "T|A|missense_variant|NM_A.1|" "T|B|missense_variant|NM_B.1|"
+expect fail "BED NM_B.2, VCF only NM_B.1" check_transcript_versions v_shift.vcf transcripts.txt
+same "mismatch reported with both versions" "NM_B.2 (TMB BED) annotated in the VCF only as NM_B.1" \
+    "$(check_transcript_versions v_shift.vcf transcripts.txt 2>&1 | tail -n1)"
+csq_vcf v_absent.vcf "T|A|missense_variant|NM_A.1|"
+expect ok "BED transcript with no variant in the sample" check_transcript_versions v_absent.vcf transcripts.txt
+csq_vcf v_empty.vcf
+expect ok "VCF with no records" check_transcript_versions v_empty.vcf transcripts.txt
+csq_vcf v_both.vcf "T|B|missense_variant|NM_B.1|,T|B|missense_variant|NM_B.2|"
+expect ok "VCF has the BED version and another" check_transcript_versions v_both.vcf transcripts.txt
+csq_vcf v_other.vcf "T|X|missense_variant|NM_X.1|,T|X|missense_variant|NM_X.2|" "."
+expect ok "other versions of non-BED transcripts, and a site with no CSQ" check_transcript_versions v_other.vcf transcripts.txt
+
+
 echo
 echo "${PASSED} passed, ${FAILED} failed"
 [[ "${FAILED}" -eq 0 ]]
